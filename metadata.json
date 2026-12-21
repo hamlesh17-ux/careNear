@@ -1,0 +1,6 @@
+{
+  "name": "CareNear",
+  "description": "AI-powered healthcare discovery and navigation platform for finding nearby hospitals, clinics, doctors, pharmacies, diagnostic centers, and emergency care across Tamil Nadu.",
+  "requestFramePermissions": ["geolocation", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

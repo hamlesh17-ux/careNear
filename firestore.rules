@@ -1,0 +1,208 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Reusable Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'hamlesh17@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ---- Entity Validation Blueprints ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.preferredLanguage in ['en', 'ta', 'hi']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedProvider(data, userId, providerId) {
+      return data.keys().hasAll([
+          'ownerId', 'providerId', 'name', 'type', 'specialtyLabel',
+          'city', 'sourceLabel', 'isDevelopmentData', 'lat', 'lng', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'providerId', 'name', 'type', 'specialtyLabel',
+          'city', 'area', 'sourceLabel', 'isDevelopmentData', 'placeId', 'lat', 'lng', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.providerId is string && data.providerId == providerId && isValidId(data.providerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.type in ['hospital', 'clinic', 'doctor', 'pharmacy', 'diagnostic']
+        && data.specialtyLabel is string && data.specialtyLabel.size() >= 1 && data.specialtyLabel.size() <= 100
+        && data.city is string && data.city.size() >= 1 && data.city.size() <= 100
+        && (!('area' in data) || (data.area is string && data.area.size() <= 140))
+        && data.sourceLabel is string && data.sourceLabel.size() >= 1 && data.sourceLabel.size() <= 60
+        && data.isDevelopmentData is bool
+        && (!('placeId' in data) || (data.placeId is string && data.placeId.size() <= 160))
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSearchHistory(data, userId) {
+      return data.keys().hasAll(['ownerId', 'query', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'query', 'createdAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.query is string && data.query.size() >= 1 && data.query.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProviderReport(data, reportId) {
+      return data.keys().hasAll([
+          'reportId', 'ownerId', 'providerId', 'providerName',
+          'sourceLabel', 'reason', 'note', 'status', 'adminNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'reportId', 'ownerId', 'reporterName', 'providerId', 'providerName',
+          'sourceLabel', 'reason', 'note', 'status', 'adminNote', 'createdAt', 'updatedAt'
+        ])
+        && data.reportId is string && data.reportId == reportId && data.reportId.size() <= 64 && isValidId(data.reportId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && (!('reporterName' in data) || (data.reporterName is string && data.reporterName.size() <= 120))
+        && data.providerId is string && isValidId(data.providerId)
+        && data.providerName is string && data.providerName.size() >= 1 && data.providerName.size() <= 160
+        && data.sourceLabel is string && data.sourceLabel.size() >= 1 && data.sourceLabel.size() <= 60
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 80
+        && data.note is string && data.note.size() <= 400
+        && data.status in ['pending_review', 'in_review', 'resolved', 'dismissed']
+        && data.adminNote is string && data.adminNote.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Health check probe doc (explicit read deny on unknown docs, allow read only for connection doc) ----
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // ---- Admin Registry (Client Read-Only for self/admin, Server/Console Write-Only) ----
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Private User Profiles (PII Isolated) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && isOwner(userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'preferredLanguage', 'updatedAt']);
+
+      allow delete: if isOwner(userId) || isAdmin();
+
+      // ---- Favorites Subcollection ----
+      match /favorites/{providerId} {
+        allow get: if isValidId(userId) && isValidId(providerId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(providerId)
+          && isOwner(userId)
+          && isValidSavedProvider(incoming(), userId, providerId)
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId) && isValidId(providerId) && (isOwner(userId) || isAdmin());
+      }
+
+      // ---- Search History Subcollection ----
+      match /history/{searchId} {
+        allow get: if isValidId(userId) && isValidId(searchId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(searchId)
+          && isOwner(userId)
+          && isValidSearchHistory(incoming(), userId)
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId) && isValidId(searchId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // ---- Community Provider Correction Reports ----
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(reportId)
+        && isValidProviderReport(incoming(), reportId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'pending_review'
+        && incoming().adminNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(reportId)
+        && isValidProviderReport(incoming(), reportId)
+        && isAdmin()
+        && incoming().reportId == existing().reportId
+        && incoming().ownerId == existing().ownerId
+        && incoming().providerId == existing().providerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
+
+      allow delete: if isValidId(reportId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}
